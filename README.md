@@ -32,3 +32,15 @@ node scripts/wls-verifier-release/check.mjs unpacked https://wls-verify.live htt
 ## Current stewardship status (Phase 1)
 
 This repository is live under **Phase 1** of [GOVERNANCE.md](GOVERNANCE.md): standalone open source, deterministic double-build CI, and written anti-Sybil handover rules are in place. Repository admin and `wls-verify.live` DNS are still held by the NexusOS founder until at least 3 independent stewards complete the 90-day probation and co-sign 2 consecutive releases (Phase 3 handover).
+
+## Run a Tiny Community Relay (Hybrid Phone + Relay Mempool)
+
+Alongside hosting a static verifier mirror, any community operator can run a zero-database **ML-DSA-65 community mempool relay** on a $5 VPS, Raspberry Pi, or laptop from the [`relay/`](relay/README.md) directory:
+
+```bash
+cd relay && npm install && node relay.mjs
+```
+
+- Verifies `WLS_SELF_CUSTODIAL_TX/1` device-signed envelopes locally with ML-DSA-65 (NIST FIPS 204) — zero `wnsp.io` dependency.
+- Wallet-address-only privacy (`wls1…`, no usernames, emails, or wave addresses).
+- Peer-to-peer gossip sync (`POST /mempool/sync`) independently re-verifies every signature before admission.

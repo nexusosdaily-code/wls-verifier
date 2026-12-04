@@ -1,0 +1,13 @@
+{
+  "name": "wls-community-relay",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone zero-database ML-DSA-65 community mempool relay for NexusOS self-custodial device-signed intents",
+  "scripts": {
+    "start": "node relay.mjs"
+  },
+  "dependencies": {
+    "@noble/post-quantum": "0.6.1"
+  }
+}
