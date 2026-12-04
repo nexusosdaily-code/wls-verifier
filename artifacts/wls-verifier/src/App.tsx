@@ -22,7 +22,7 @@ import { CHAIN_RECEIPT_LABEL } from '../../../shared/wls-chain-receipt';
 import { FinancialEvidenceCheck } from './FinancialEvidenceCheck';
 import { HistoryCheck } from './HistoryCheck';
 import { ForkReportInspector } from './ForkReportInspector';
-import { MirrorSelfVerify } from './MirrorSelfVerify';
+import { MirrorSelfVerify, downloadRelayStarterScript } from './MirrorSelfVerify';
 import { SplitViewCheck } from './SplitViewCheck';
 import {
   FILE_REFERENCE_BYTES, fileReferenceText, readFileReference, readVerifierTarget, requireExplorerMatch,
@@ -96,6 +96,7 @@ function App() {
   const [trust, setTrust] = useState<TrustDisplay>(hasTrustChannel ? 'checking' : undefined);
   const [trustError, setTrustError] = useState<string | null>(null);
   const [trustBusy, setTrustBusy] = useState(false);
+  const [showRelayPrompt, setShowRelayPrompt] = useState(true);
   const [, tickClock] = useState(0);
   const gen = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
@@ -340,6 +341,48 @@ function App() {
             </Btn>
           </div>
         </header>
+
+        {showRelayPrompt && (
+          <aside
+            role="region"
+            aria-label="Run a community mirror or relay"
+            data-testid="banner-community-relay-prompt"
+            className="mt-4 border-2 border-primary/50 bg-card p-3.5 sm:p-4"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="space-y-1">
+                <div className="font-mono text-[11px] uppercase tracking-widest text-primary">
+                  Community Mirror &amp; Relay Kit · Zero Cookies
+                </div>
+                <p className="text-sm text-foreground leading-snug">
+                  <strong>Help decentralize verification:</strong> download our starter kit to run your own
+                  zero-cookie verifier mirror or tiny ML-DSA-65 community relay on a $5 VPS, Raspberry Pi, or laptop.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss community relay prompt"
+                data-testid="button-dismiss-relay-prompt"
+                onClick={() => setShowRelayPrompt(false)}
+                className="min-h-9 min-w-9 shrink-0 border border-border px-2 text-xs text-muted-foreground hover:text-foreground"
+              >
+                ×
+              </button>
+            </div>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <Btn testid="button-prompt-download-relay" variant="solid" onClick={downloadRelayStarterScript}>
+                Download Relay Starter (.sh)
+              </Btn>
+              <Btn
+                testid="button-prompt-jump-guide"
+                onClick={() => document.getElementById('community-mirror-relay')?.scrollIntoView({ behavior: 'smooth' })}
+              >
+                Mirror &amp; Relay Guide
+              </Btn>
+            </div>
+          </aside>
+        )}
+
         <p className="mt-3 text-sm text-muted-foreground">
           Runs in this browser. No upload, no login. Saved proofs can be checked without starting a new transfer.
           {offline === 'unavailable' && ' Offline preparation is unavailable in this environment.'}

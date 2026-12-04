@@ -4,6 +4,40 @@ import { HISTORY_DOMAIN, PINNED_GENESIS_SHA256 } from "./history-check";
 const BUILD_CMD = "node scripts/wls-verifier-release/build.mjs <git-revision> release.tar";
 const VERIFY_CMD = "node scripts/wls-verifier-release/check.mjs <unpacked-archive> https://<mirror-domain> https://wnsp.io";
 const CADDY_CMD = "PORT=8080 bash start.sh";
+const RELAY_CMD = "git clone https://github.com/nexusosdaily-code/wls-verifier.git && cd wls-verifier/relay && npm install && node relay.mjs";
+const REPO_URL = "https://github.com/nexusosdaily-code/wls-verifier";
+const RELAY_REPO_URL = "https://github.com/nexusosdaily-code/wls-verifier/tree/main/relay";
+
+export function buildRelayStarterScript(): string {
+  return [
+    "#!/usr/bin/env bash",
+    "# NexusOS Tiny Community Relay Starter (ML-DSA-65 · Zero Database · Zero wnsp.io Dependency)",
+    "# Source: https://github.com/nexusosdaily-code/wls-verifier/tree/main/relay",
+    "set -euo pipefail",
+    "",
+    "REPO_DIR=\"${WLS_VERIFIER_DIR:-wls-verifier}\"",
+    "if [ ! -d \"$REPO_DIR\" ]; then",
+    "  git clone https://github.com/nexusosdaily-code/wls-verifier.git \"$REPO_DIR\"",
+    "fi",
+    "cd \"$REPO_DIR/relay\"",
+    "npm install",
+    "",
+    "export RELAY_PORT=\"${RELAY_PORT:-8787}\"",
+    "export RELAY_LABEL=\"${RELAY_LABEL:-Community WLS Relay}\"",
+    "export RELAY_DATA_FILE=\"${RELAY_DATA_FILE:-./relay-mempool.jsonl}\"",
+    "export RELAY_SYNC_INTERVAL_MS=\"${RELAY_SYNC_INTERVAL_MS:-30000}\"",
+    "# Optional: comma-separated https:// peer relay URLs for 3-layer gossip",
+    "# export RELAY_PEERS=\"https://relay-peer-1.example.org\"",
+    "",
+    "echo \"Starting WLS Community Relay on port $RELAY_PORT...\"",
+    "exec node relay.mjs",
+    "",
+  ].join("\n");
+}
+
+export function downloadRelayStarterScript() {
+  downloadTextFile("start-wls-community-relay.sh", buildRelayStarterScript());
+}
 
 function buildMirrorGuideText(origin: string): string {
   return [
@@ -37,6 +71,13 @@ function buildMirrorGuideText(origin: string): string {
     "   Note: Replit Static mirrors pass byte-for-byte and zero-cookie checks, but",
     "   their wildcard CSP prevents fresh offline service-worker caching. Use Caddy",
     "   on an independent host for full offline reload.",
+    "",
+    "4. RUN A TINY COMMUNITY RELAY (HYBRID PHONE + RELAY MEMPOOL)",
+    "   Verify self-custodial ML-DSA-65 device-signed intents locally with 3-layer",
+    "   peer gossip (push-on-admit, /mempool/ids delta sync, 30s auto-sync) on a",
+    "   $5 VPS, Raspberry Pi, or laptop — zero database, zero wnsp.io dependency:",
+    `   ${RELAY_CMD}`,
+    `   Source & docs: ${RELAY_REPO_URL}`,
     "",
     "OPERATOR DISCLOSURE",
     "-------------------",
@@ -87,11 +128,17 @@ export function MirrorSelfVerify() {
 
   function downloadGuide() {
     downloadTextFile("wls-verifier-mirror-guide.txt", buildMirrorGuideText(origin));
-    setStatus("Downloaded offline mirror verification & self-host guide.");
+    setStatus("Downloaded offline mirror & community relay guide.");
+  }
+
+  function downloadStarter() {
+    downloadRelayStarterScript();
+    setStatus("Downloaded start-wls-community-relay.sh starter script.");
   }
 
   return (
     <section
+      id="community-mirror-relay"
       className="mt-5 border border-card-border bg-card p-4 sm:p-5"
       aria-label="Verify this mirror and run your own"
       data-testid="section-mirror-self-verify"
@@ -161,17 +208,49 @@ export function MirrorSelfVerify() {
           </div>
           <pre className="overflow-x-auto bg-background/60 p-2 font-mono text-[11px]">{CADDY_CMD}</pre>
         </div>
+
+        <div className="border border-border p-2.5 space-y-1">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-medium text-foreground">4. Run a Tiny Community Relay (ML-DSA-65 · 3-layer peer gossip)</span>
+            <button
+              type="button"
+              data-testid="button-copy-relay-cmd"
+              onClick={() => void copyCommand("relay", RELAY_CMD)}
+              className="min-h-9 border border-input bg-card px-2.5 text-xs font-medium"
+            >
+              {copiedKey === "relay" ? "Copied" : "Copy"}
+            </button>
+          </div>
+          <pre className="overflow-x-auto bg-background/60 p-2 font-mono text-[11px]">{RELAY_CMD}</pre>
+        </div>
       </div>
 
       <div className="mt-3 flex flex-wrap gap-2">
+        <button
+          type="button"
+          data-testid="button-download-relay-starter"
+          onClick={downloadStarter}
+          className="min-h-11 border border-primary bg-primary px-4 text-sm font-medium text-primary-foreground hover:bg-primary/90"
+        >
+          Download Community Relay starter (.sh)
+        </button>
         <button
           type="button"
           data-testid="button-download-mirror-guide"
           onClick={downloadGuide}
           className="min-h-11 border border-input bg-card px-4 text-sm font-medium"
         >
-          Download mirror &amp; self-host guide (.txt)
+          Download mirror &amp; relay guide (.txt)
         </button>
+        <a
+          href={RELAY_REPO_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+          data-testid="link-relay-github"
+          className="inline-flex min-h-11 items-center border border-input bg-card px-4 text-sm font-medium text-foreground hover:border-foreground"
+        >
+          View on GitHub ({REPO_URL.replace("https://github.com/", "")})
+        </a>
       </div>
 
       {status && (
