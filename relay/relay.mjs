@@ -6,9 +6,11 @@
  * a static wls-verifier mirror — zero database, zero wnsp.io dependency,
  * zero user accounts or PII.
  *
- * Every transaction admitted to the mempool is verified locally with
- * ML-DSA-65 (NIST FIPS 204) directly against the sender's embedded public key
- * and derived wls1... address.
+ * Features:
+ * - Local ML-DSA-65 (NIST FIPS 204) signature + wls1 address verification
+ * - Instant push-on-admit gossip to peer relays (with duplicate loop-prevention)
+ * - Bandwidth-saving delta sync (/mempool/ids root short-circuit + missing tx fetch)
+ * - Automatic background sync timer (with overlap protection and clean shutdown)
  */
 import http from "node:http";
 import { createHash } from "node:crypto";
@@ -27,6 +29,8 @@ const KINDS = new Set(["transfer_intent", "proof_anchor", "cosign_attestation", 
 const MAX_BODY_BYTES = 16 * 1024;
 const MAX_TTL_MS = 7 * 86_400_000;
 const MAX_AMOUNT_SATS = 21_000_000n * 100_000_000n;
+const MAX_DELTA_BATCH = 100;
+const PEER_TIMEOUT_MS = 5000;
 
 const HEX64_RE = /^[a-f0-9]{64}$/;
 const PUBKEY_HEX_RE = /^[a-f0-9]{3904}$/;
@@ -68,6 +72,37 @@ function fromHex(hex) {
 
 function isIsoUtc(v) {
   return typeof v === "string" && ISO_UTC_RE.test(v) && Number.isFinite(Date.parse(v)) && new Date(v).toISOString() === v;
+}
+
+export function normalizePeerUrl(raw, { allowLocalPeers = false } = {}) {
+  let u;
+  try {
+    u = new URL(String(raw).trim());
+  } catch {
+    return null;
+  }
+  if (u.username || u.password || u.search || u.hash) return null;
+  const host = u.hostname.toLowerCase();
+  const isLocal =
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "::1" ||
+    host === "[::1]";
+  if (allowLocalPeers && isLocal && (u.protocol === "http:" || u.protocol === "https:")) {
+    return `${u.origin}${u.pathname.replace(/\/+$/, "")}`;
+  }
+  if (u.protocol !== "https:") return null;
+  if (
+    !host ||
+    !host.includes(".") ||
+    isLocal ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    /^10\.|^192\.168\.|^169\.254\.|^172\.(1[6-9]|2\d|3[0-1])\.|^0\.|^\[/.test(host)
+  ) {
+    return null;
+  }
+  return `${u.origin}${u.pathname.replace(/\/+$/, "")}`;
 }
 
 export function verifyEnvelopeLocal(envelope, nowMs = Date.now()) {
@@ -146,11 +181,19 @@ export function createCommunityRelay(options = {}) {
   const maxEntries = Number(options.maxEntries || 2000);
   const maxPerAddress = Number(options.maxPerAddress || 64);
   const dataFile = options.dataFile || null;
-  const peers = Array.isArray(options.peers) ? options.peers.filter(Boolean) : [];
+  const allowLocalPeers = Boolean(options.allowLocalPeers);
+  const gossipOnAdmit = options.gossipOnAdmit !== false;
+  const peerTimeoutMs = Number(options.peerTimeoutMs || PEER_TIMEOUT_MS);
+  const peers = (Array.isArray(options.peers) ? options.peers : [])
+    .map((p) => normalizePeerUrl(p, { allowLocalPeers }))
+    .filter(Boolean);
   const fetchImpl = options.fetchImpl || globalThis.fetch;
 
   /** @type {Map<string, any>} */
   const mempool = new Map();
+  let syncInFlight = false;
+  /** @type {ReturnType<typeof setInterval> | null} */
+  let syncTimer = null;
 
   function pruneExpired(nowMs = Date.now()) {
     for (const [txId, entry] of mempool.entries()) {
@@ -168,7 +211,31 @@ export function createCommunityRelay(options = {}) {
     return n;
   }
 
-  function admit(envelope, { persist = true, nowMs = Date.now() } = {}) {
+  async function gossipTxToPeers(tx) {
+    if (!gossipOnAdmit || peers.length === 0) return { pushed: 0, errors: [] };
+    const body = JSON.stringify(tx);
+    let pushed = 0;
+    const errors = [];
+    await Promise.all(
+      peers.map(async (peer) => {
+        try {
+          const res = await fetchImpl(`${peer}/mempool/tx`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body,
+            signal: AbortSignal.timeout(peerTimeoutMs),
+          });
+          if (res.ok) pushed++;
+          else errors.push(`${peer}: HTTP ${res.status}`);
+        } catch (err) {
+          errors.push(`${peer}: ${err instanceof Error ? err.message : "push failed"}`);
+        }
+      }),
+    );
+    return { pushed, errors };
+  }
+
+  function admit(envelope, { persist = true, nowMs = Date.now(), gossip = false } = {}) {
     pruneExpired(nowMs);
     const check = verifyEnvelopeLocal(envelope, nowMs);
     if (!check.ok) return { admitted: false, status: 400, error: check.error };
@@ -187,6 +254,10 @@ export function createCommunityRelay(options = {}) {
       mkdirSync(dirname(dataFile), { recursive: true });
       appendFileSync(dataFile, `${JSON.stringify(tx)}\n`, "utf8");
     }
+    if (gossip && gossipOnAdmit && peers.length > 0) {
+      // Fire-and-forget fan-out; duplicates on peers return 200 and do not re-push
+      void gossipTxToPeers(tx);
+    }
     return { admitted: true, duplicate: false, txId: tx.txId, mempoolRoot: computeRoot([...mempool.keys()]) };
   }
 
@@ -195,36 +266,114 @@ export function createCommunityRelay(options = {}) {
     const lines = readFileSync(dataFile, "utf8").split("\n").filter(Boolean);
     for (const line of lines) {
       try {
-        admit(JSON.parse(line), { persist: false });
+        admit(JSON.parse(line), { persist: false, gossip: false });
       } catch {
         // Skip corrupted or expired lines safely
       }
     }
   }
 
+  /**
+   * Bandwidth-saving delta sync:
+   * 1. Fetch peer's lightweight /mempool/ids (just txIds + mempoolRoot).
+   * 2. If mempoolRoot matches ours, skip completely (0 tx downloads).
+   * 3. Otherwise fetch ONLY missing txIds via /mempool/tx/:txId and verify ML-DSA-65 locally.
+   * 4. Falls back to full /mempool if talking to an older peer without /mempool/ids.
+   */
   async function syncFromPeers(peerList = peers) {
-    const summary = { peersChecked: 0, imported: 0, rejected: 0, errors: [] };
-    for (const rawPeer of peerList) {
-      const peer = String(rawPeer).replace(/\/+$/, "");
-      summary.peersChecked++;
-      try {
-        const res = await fetchImpl(`${peer}/mempool`);
-        if (!res.ok) {
-          summary.errors.push(`${peer}: HTTP ${res.status}`);
+    if (syncInFlight) {
+      return {
+        peersChecked: 0,
+        skippedUnchanged: 0,
+        imported: 0,
+        rejected: 0,
+        errors: [],
+        busy: true,
+        count: mempool.size,
+        mempoolRoot: computeRoot([...mempool.keys()]),
+      };
+    }
+    syncInFlight = true;
+    const summary = { peersChecked: 0, skippedUnchanged: 0, imported: 0, rejected: 0, errors: [] };
+    try {
+      pruneExpired();
+      for (const rawPeer of peerList) {
+        const peer = normalizePeerUrl(rawPeer, { allowLocalPeers });
+        if (!peer) {
+          summary.errors.push(`Rejected unsafe peer URL: ${String(rawPeer)}`);
           continue;
         }
-        const body = await res.json();
-        const items = Array.isArray(body?.transactions) ? body.transactions : [];
-        for (const tx of items) {
-          const r = admit(tx);
-          if (r.admitted && !r.duplicate) summary.imported++;
-          else if (!r.admitted) summary.rejected++;
+        summary.peersChecked++;
+        try {
+          const localRoot = computeRoot([...mempool.keys()]);
+          const idsRes = await fetchImpl(`${peer}/mempool/ids`, {
+            signal: AbortSignal.timeout(peerTimeoutMs),
+          });
+
+          if (idsRes.ok) {
+            const idsBody = await idsRes.json();
+            if (typeof idsBody?.mempoolRoot === "string" && idsBody.mempoolRoot === localRoot) {
+              summary.skippedUnchanged++;
+              continue;
+            }
+            const peerIds = Array.isArray(idsBody?.txIds) ? idsBody.txIds : [];
+            const missing = peerIds
+              .filter((id) => typeof id === "string" && HEX64_RE.test(id) && !mempool.has(id))
+              .slice(0, MAX_DELTA_BATCH);
+
+            for (const txId of missing) {
+              const txRes = await fetchImpl(`${peer}/mempool/tx/${txId}`, {
+                signal: AbortSignal.timeout(peerTimeoutMs),
+              });
+              if (!txRes.ok) continue;
+              const txBody = await txRes.json();
+              const r = admit(txBody?.transaction, { gossip: false });
+              if (r.admitted && !r.duplicate) summary.imported++;
+              else if (!r.admitted) summary.rejected++;
+            }
+            continue;
+          }
+
+          // Fallback for older peers that only expose /mempool
+          const res = await fetchImpl(`${peer}/mempool`, {
+            signal: AbortSignal.timeout(peerTimeoutMs),
+          });
+          if (!res.ok) {
+            summary.errors.push(`${peer}: HTTP ${res.status}`);
+            continue;
+          }
+          const body = await res.json();
+          const items = Array.isArray(body?.transactions) ? body.transactions : [];
+          for (const tx of items) {
+            const r = admit(tx, { gossip: false });
+            if (r.admitted && !r.duplicate) summary.imported++;
+            else if (!r.admitted) summary.rejected++;
+          }
+        } catch (err) {
+          summary.errors.push(`${peer}: ${err instanceof Error ? err.message : "sync failed"}`);
         }
-      } catch (err) {
-        summary.errors.push(`${peer}: ${err instanceof Error ? err.message : "sync failed"}`);
       }
+      return { ...summary, count: mempool.size, mempoolRoot: computeRoot([...mempool.keys()]) };
+    } finally {
+      syncInFlight = false;
     }
-    return { ...summary, count: mempool.size, mempoolRoot: computeRoot([...mempool.keys()]) };
+  }
+
+  function startAutoSync(intervalMs = 30_000) {
+    stopAutoSync();
+    const safeMs = Math.max(250, Number(intervalMs) || 30_000);
+    if (peers.length === 0) return;
+    syncTimer = setInterval(() => {
+      void syncFromPeers();
+    }, safeMs);
+    if (typeof syncTimer.unref === "function") syncTimer.unref();
+  }
+
+  function stopAutoSync() {
+    if (syncTimer) {
+      clearInterval(syncTimer);
+      syncTimer = null;
+    }
   }
 
   function snapshot() {
@@ -237,6 +386,17 @@ export function createCommunityRelay(options = {}) {
       count: transactions.length,
       mempoolRoot: computeRoot(transactions.map((t) => t.txId)),
       transactions,
+    };
+  }
+
+  function idsSnapshot() {
+    pruneExpired();
+    const txIds = [...mempool.keys()].sort();
+    return {
+      schema: "WLS_COMMUNITY_RELAY_IDS/1",
+      count: txIds.length,
+      mempoolRoot: computeRoot(txIds),
+      txIds,
     };
   }
 
@@ -295,9 +455,15 @@ export function createCommunityRelay(options = {}) {
         status: "ok",
         label,
         disclosure,
+        peerCount: peers.length,
+        autoSyncActive: Boolean(syncTimer),
         mempoolCount: mempool.size,
         mempoolRoot: computeRoot([...mempool.keys()]),
       });
+    }
+
+    if (req.method === "GET" && url.pathname === "/mempool/ids") {
+      return sendJson(res, 200, idsSnapshot());
     }
 
     if (req.method === "GET" && url.pathname === "/mempool") {
@@ -316,7 +482,7 @@ export function createCommunityRelay(options = {}) {
     if (req.method === "POST" && url.pathname === "/mempool/tx") {
       try {
         const body = await readJsonBody(req);
-        const result = admit(body);
+        const result = admit(body, { gossip: true });
         if (!result.admitted) return sendJson(res, result.status || 400, { error: result.error });
         return sendJson(res, result.duplicate ? 200 : 201, result);
       } catch (err) {
@@ -332,20 +498,32 @@ export function createCommunityRelay(options = {}) {
     return sendJson(res, 404, { error: "Not found" });
   });
 
-  return { server, admit, snapshot, syncFromPeers };
+  server.on("close", () => stopAutoSync());
+
+  if (options.syncIntervalMs && Number(options.syncIntervalMs) > 0) {
+    startAutoSync(Number(options.syncIntervalMs));
+  }
+
+  return { server, admit, snapshot, idsSnapshot, syncFromPeers, gossipTxToPeers, startAutoSync, stopAutoSync };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const port = Number(process.env.RELAY_PORT || 8787);
   const host = process.env.RELAY_HOST || "0.0.0.0";
   const peers = (process.env.RELAY_PEERS || "").split(",").map((s) => s.trim()).filter(Boolean);
+  const syncIntervalMs = Number(process.env.RELAY_SYNC_INTERVAL_MS || 30_000);
+  const allowLocalPeers = process.env.RELAY_ALLOW_LOCAL_PEERS === "true";
   const relay = createCommunityRelay({
     label: process.env.RELAY_LABEL || "Community WLS Relay",
     disclosure: process.env.RELAY_DISCLOSURE,
     dataFile: process.env.RELAY_DATA_FILE || "./relay-mempool.jsonl",
     peers,
+    allowLocalPeers,
+    syncIntervalMs: peers.length > 0 ? syncIntervalMs : 0,
   });
   relay.server.listen(port, host, () => {
-    console.log(`[wls-community-relay] listening on http://${host}:${port} (${peers.length} configured peers)`);
+    console.log(
+      `[wls-community-relay] listening on http://${host}:${port} (${peers.length} peers, auto-sync ${peers.length > 0 ? `${syncIntervalMs}ms` : "off"})`,
+    );
   });
 }
