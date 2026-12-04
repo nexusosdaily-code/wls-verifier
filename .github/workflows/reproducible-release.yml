@@ -1,0 +1,58 @@
+name: Reproducible release verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  reproducible-build:
+    name: Double-build deterministic archive & package check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.23.4"
+
+      - name: Install pinned pnpm 10.26.1
+        run: npm install -g pnpm@10.26.1 && pnpm --version
+
+      - name: First build (online lockfile fetch)
+        run: node scripts/wls-verifier-release/build.mjs HEAD /tmp/wls-release-1.tar
+
+      - name: Second build (offline from cached store)
+        run: node scripts/wls-verifier-release/build.mjs HEAD /tmp/wls-release-2.tar --offline
+
+      - name: Assert byte-for-byte reproducibility & pinned SHA-256 match
+        run: |
+          SHA1=$(sha256sum /tmp/wls-release-1.tar | awk '{print $1}')
+          SHA2=$(sha256sum /tmp/wls-release-2.tar | awk '{print $1}')
+          PINNED=$(tr -d '[:space:]' < scripts/wls-verifier-release/mirror/RELEASE_SHA256)
+          echo "Build 1 SHA-256: $SHA1"
+          echo "Build 2 SHA-256: $SHA2"
+          echo "Pinned  SHA-256: $PINNED"
+          if [ "$SHA1" != "$SHA2" ]; then
+            echo "ERROR: Online and offline builds diverged!"
+            exit 1
+          fi
+          if [ "$SHA1" != "$PINNED" ]; then
+            echo "ERROR: Rebuilt archive does not match RELEASE_SHA256!"
+            exit 1
+          fi
+          echo "PASS: Double-build deterministic archive matches RELEASE_SHA256."
+
+      - name: Verify unpacked package structure with check.mjs
+        run: |
+          mkdir -p /tmp/wls-unpacked
+          tar -xf /tmp/wls-release-1.tar -C /tmp/wls-unpacked
+          node scripts/wls-verifier-release/check.mjs /tmp/wls-unpacked
