@@ -18,7 +18,7 @@ const inputs = [
   ...[
     "index.html", "vite.config.ts", "public/favicon.svg", "public/robots.txt",
     "src/App.tsx", "src/BlockLinkFilePicker.tsx", "src/BuildBlockLinkCheck.tsx", "src/ContractBlockLinkCheck.tsx", "src/FinanceBlockLinkCheck.tsx",
-    "src/FinancialEvidenceCheck.tsx", "src/ForkReportInspector.tsx", "src/HistoryCheck.tsx", "src/MirrorSelfVerify.tsx", "src/ReceiptBlockLinkCheck.tsx", "src/SplitViewCheck.tsx", "src/components/error-boundary.tsx", "src/index.css", "src/main.tsx",
+    "src/FinancialEvidenceCheck.tsx", "src/ForkReportInspector.tsx", "src/HistoryCheck.tsx", "src/MirrorSelfVerify.tsx", "src/ReceiptBlockLinkCheck.tsx", "src/RelayProofCheck.tsx", "src/SplitViewCheck.tsx", "src/components/error-boundary.tsx", "src/index.css", "src/main.tsx",
     "src/history-check.ts", "src/history-checkpoint-store.ts", "src/offline-sw.js", "src/replay.worker.ts", "src/verifier-client.ts", "src/verifier-trust-client.ts",
     "src/trust-checkpoint-store.ts", "src/verification-job.ts", "src/verification.worker.ts",
     "src/samples/build.wlsproof", "src/samples/file.wlsproof", "src/samples/pins.json",
@@ -28,7 +28,7 @@ const inputs = [
     "transaction-reconciliation", "transaction-reconciliation-example", "vm-security", "wavelength-python",
     "wavelength-python-expression", "wavelength-python-vm", "wls-build-contract", "wls-build-link", "wls-chain-receipt",
     "wls-contract-signature", "wls-core-parser", "wls-core-runtime", "wls-fin-exact", "wls-finance-link",
-    "wls-portable-proof", "wls-portable-replay", "wls-verifier-handoff", "wls-verifier-trust", "wnsp-model",
+    "wls-portable-proof", "wls-portable-replay", "wls-self-custodial-tx", "wls-verifier-handoff", "wls-verifier-trust", "wnsp-model",
   ].map(file => `shared/${file}.ts`),
   "shared/TransactionReconciliation.tsx", "shared/transaction-reconciliation.css", livePinFile,
 ].sort();

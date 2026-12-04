@@ -24,6 +24,7 @@ import { HistoryCheck } from './HistoryCheck';
 import { ForkReportInspector } from './ForkReportInspector';
 import { MirrorSelfVerify, downloadRelayStarterScript } from './MirrorSelfVerify';
 import { SplitViewCheck } from './SplitViewCheck';
+import { RelayProofCheck } from './RelayProofCheck';
 import {
   FILE_REFERENCE_BYTES, fileReferenceText, readFileReference, readVerifierTarget, requireExplorerMatch,
   verifierHandoffPath, type FileExplorerTarget,
@@ -572,6 +573,7 @@ function App() {
         <ForkReportInspector />
         <MirrorSelfVerify />
         <SplitViewCheck />
+        <RelayProofCheck />
 
         {__WLS_PREVIEW_TEST_TOOLS__ && view?.kind === 'build' && (
           <section className="mt-5 border border-card-border bg-card p-4 sm:p-5">
