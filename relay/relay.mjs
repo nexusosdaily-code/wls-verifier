@@ -13,8 +13,8 @@
  * - Automatic background sync timer (with overlap protection and clean shutdown)
  */
 import http from "node:http";
-import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
@@ -24,9 +24,14 @@ const TX_DOMAIN = "NEXUS-WLS-SELF-CUSTODIAL-TX-V1";
 const ADDR_DOMAIN = "NEXUS-WLS-DEVICE-ADDR-V1:";
 const SCHEME = "ML-DSA-65/FIPS-204";
 const CUSTODY = "device_self_custodial";
+const BLOCK_SCHEMA = "WLS_RELAY_BLOCK/1";
+const BLOCK_DOMAIN = "NEXUS-WLS-RELAY-BLOCK-V1";
+const GENESIS_PREV_HASH = "0".repeat(64);
 const KINDS = new Set(["transfer_intent", "proof_anchor", "cosign_attestation", "relay_checkpoint"]);
 
 const MAX_BODY_BYTES = 16 * 1024;
+const MAX_BLOCK_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_BLOCK_TXS = 500;
 const MAX_TTL_MS = 7 * 86_400_000;
 const MAX_AMOUNT_SATS = 21_000_000n * 100_000_000n;
 const MAX_DELTA_BATCH = 100;
@@ -34,6 +39,7 @@ const PEER_TIMEOUT_MS = 5000;
 
 const HEX64_RE = /^[a-f0-9]{64}$/;
 const PUBKEY_HEX_RE = /^[a-f0-9]{3904}$/;
+const SECRET_KEY_HEX_RE = /^[a-f0-9]{8064}$/;
 const SIG_HEX_RE = /^[a-f0-9]{6618}$/;
 const DEVICE_ADDR_RE = /^wls1[a-f0-9]{40}$/;
 const RECIPIENT_ADDR_RE = /^(?:wls1[a-f0-9]{40}|WLS-[A-Z0-9-]{8,64}|[a-f0-9]{32,64})$/;
@@ -62,12 +68,140 @@ function sha256Hex(text) {
   return createHash("sha256").update(text).digest("hex");
 }
 
+function toHex(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
 function fromHex(hex) {
   const out = new Uint8Array(hex.length / 2);
   for (let i = 0; i < out.length; i++) {
     out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
   }
   return out;
+}
+
+function deriveAddress(publicKeyHex) {
+  return `wls1${sha256Hex(`${ADDR_DOMAIN}${publicKeyHex}`).slice(0, 40)}`;
+}
+
+function loadOrCreateSealerIdentity(sealerKeyFile) {
+  if (sealerKeyFile && existsSync(sealerKeyFile)) {
+    try {
+      const parsed = JSON.parse(readFileSync(sealerKeyFile, "utf8"));
+      if (PUBKEY_HEX_RE.test(parsed?.publicKey) && SECRET_KEY_HEX_RE.test(parsed?.secretKey)) {
+        return {
+          publicKey: parsed.publicKey,
+          secretKey: parsed.secretKey,
+          address: deriveAddress(parsed.publicKey),
+        };
+      }
+    } catch {
+      // fall through to regenerate
+    }
+  }
+  const { publicKey, secretKey } = ml_dsa65.keygen(randomBytes(32));
+  const publicKeyHex = toHex(publicKey);
+  const secretKeyHex = toHex(secretKey);
+  const id = {
+    publicKey: publicKeyHex,
+    secretKey: secretKeyHex,
+    address: deriveAddress(publicKeyHex),
+  };
+  if (sealerKeyFile) {
+    mkdirSync(dirname(sealerKeyFile), { recursive: true });
+    writeFileSync(sealerKeyFile, JSON.stringify(id, null, 2) + "\n", { mode: 0o600 });
+  }
+  return id;
+}
+
+export function verifyBlockLocal(block, { expectedPreviousBlockHash, nowMs = Date.now() } = {}) {
+  if (!block || typeof block !== "object" || Array.isArray(block)) {
+    return { ok: false, error: "Relay block must be a JSON object." };
+  }
+  const expectedKeys = [
+    "blockHash", "custody", "height", "merkleRoot", "previousBlockHash", "schema",
+    "scheme", "sealedAt", "sealerAddress", "sealerPublicKey", "signature", "transactions", "txCount",
+  ].join(",");
+  if (Object.keys(block).sort().join(",") !== expectedKeys) {
+    return { ok: false, error: "Relay block has unexpected or missing fields." };
+  }
+  if (block.schema !== BLOCK_SCHEMA) return { ok: false, error: "Unsupported relay block schema." };
+  if (typeof block.height !== "number" || !Number.isSafeInteger(block.height) || block.height < 0) {
+    return { ok: false, error: "Invalid block height." };
+  }
+  if (typeof block.previousBlockHash !== "string" || !HEX64_RE.test(block.previousBlockHash)) {
+    return { ok: false, error: "Invalid previousBlockHash." };
+  }
+  if (expectedPreviousBlockHash !== undefined && block.previousBlockHash !== expectedPreviousBlockHash) {
+    return { ok: false, error: "previousBlockHash does not match expected parent block." };
+  }
+  if (typeof block.merkleRoot !== "string" || !HEX64_RE.test(block.merkleRoot)) {
+    return { ok: false, error: "Invalid merkleRoot." };
+  }
+  if (!isIsoUtc(block.sealedAt)) return { ok: false, error: "Invalid sealedAt timestamp." };
+  if (block.scheme !== SCHEME || block.custody !== CUSTODY) {
+    return { ok: false, error: "Unsupported block signing scheme or custody." };
+  }
+  if (typeof block.sealerPublicKey !== "string" || !PUBKEY_HEX_RE.test(block.sealerPublicKey)) {
+    return { ok: false, error: "Invalid sealer public key." };
+  }
+  if (typeof block.sealerAddress !== "string" || !DEVICE_ADDR_RE.test(block.sealerAddress)) {
+    return { ok: false, error: "Invalid sealer address." };
+  }
+  if (block.sealerAddress !== deriveAddress(block.sealerPublicKey)) {
+    return { ok: false, error: "sealerAddress does not match sealerPublicKey." };
+  }
+  if (typeof block.blockHash !== "string" || !HEX64_RE.test(block.blockHash)) {
+    return { ok: false, error: "Invalid blockHash." };
+  }
+  if (typeof block.signature !== "string" || !SIG_HEX_RE.test(block.signature)) {
+    return { ok: false, error: "Invalid block signature encoding." };
+  }
+  if (!Array.isArray(block.transactions) || block.transactions.length === 0 || block.transactions.length > MAX_BLOCK_TXS) {
+    return { ok: false, error: "Block must contain between 1 and 500 transactions." };
+  }
+  if (block.txCount !== block.transactions.length) {
+    return { ok: false, error: "txCount mismatch." };
+  }
+  const txIds = [];
+  let prevId = "";
+  for (const tx of block.transactions) {
+    const check = verifyEnvelopeLocal(tx, nowMs);
+    if (!check.ok) return { ok: false, error: `Invalid tx in block: ${check.error}` };
+    if (prevId && check.tx.txId <= prevId) {
+      return { ok: false, error: "Block transactions must be strictly ordered by ascending txId." };
+    }
+    prevId = check.tx.txId;
+    txIds.push(check.tx.txId);
+  }
+  const expectedMerkle = computeRoot(txIds);
+  if (block.merkleRoot !== expectedMerkle) {
+    return { ok: false, error: "Block merkleRoot mismatch." };
+  }
+  const header = {
+    schema: BLOCK_SCHEMA,
+    height: block.height,
+    previousBlockHash: block.previousBlockHash,
+    merkleRoot: block.merkleRoot,
+    txCount: block.txCount,
+    sealedAt: block.sealedAt,
+    sealerAddress: block.sealerAddress,
+    sealerPublicKey: block.sealerPublicKey,
+    scheme: SCHEME,
+    custody: CUSTODY,
+  };
+  const canonicalPayload = canonical([BLOCK_DOMAIN, header]);
+  const expectedHash = sha256Hex(canonicalPayload);
+  if (block.blockHash !== expectedHash) {
+    return { ok: false, error: "Block blockHash mismatch." };
+  }
+  const validSig = ml_dsa65.verify(fromHex(block.signature), utf8.encode(canonicalPayload), fromHex(block.sealerPublicKey));
+  if (!validSig) return { ok: false, error: "ML-DSA-65 block sealer signature failed." };
+  return { ok: true, block, txIds };
 }
 
 function isIsoUtc(v) {
@@ -181,6 +315,8 @@ export function createCommunityRelay(options = {}) {
   const maxEntries = Number(options.maxEntries || 2000);
   const maxPerAddress = Number(options.maxPerAddress || 64);
   const dataFile = options.dataFile || null;
+  const blocksFile = options.blocksFile || null;
+  const sealer = loadOrCreateSealerIdentity(options.sealerKeyFile || null);
   const allowLocalPeers = Boolean(options.allowLocalPeers);
   const gossipOnAdmit = options.gossipOnAdmit !== false;
   const peerTimeoutMs = Number(options.peerTimeoutMs || PEER_TIMEOUT_MS);
@@ -191,6 +327,12 @@ export function createCommunityRelay(options = {}) {
 
   /** @type {Map<string, any>} */
   const mempool = new Map();
+  /** @type {any[]} */
+  const blocks = [];
+  /** @type {Set<string>} */
+  const sealedTxIds = new Set();
+  /** @type {Set<string>} */
+  const blockHashes = new Set();
   let syncInFlight = false;
   /** @type {ReturnType<typeof setInterval> | null} */
   let syncTimer = null;
@@ -261,6 +403,92 @@ export function createCommunityRelay(options = {}) {
     return { admitted: true, duplicate: false, txId: tx.txId, mempoolRoot: computeRoot([...mempool.keys()]) };
   }
 
+  async function gossipBlockToPeers(block) {
+    if (!gossipOnAdmit || peers.length === 0) return { pushed: 0, errors: [] };
+    const body = JSON.stringify(block);
+    let pushed = 0;
+    const errors = [];
+    await Promise.all(
+      peers.map(async (peer) => {
+        try {
+          const res = await fetchImpl(`${peer}/blocks`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body,
+            signal: AbortSignal.timeout(peerTimeoutMs),
+          });
+          if (res.ok) pushed++;
+          else errors.push(`${peer}: HTTP ${res.status}`);
+        } catch (err) {
+          errors.push(`${peer}: ${err instanceof Error ? err.message : "block push failed"}`);
+        }
+      }),
+    );
+    return { pushed, errors };
+  }
+
+  function latestBlockHash() {
+    return blocks.length > 0 ? blocks[blocks.length - 1].blockHash : GENESIS_PREV_HASH;
+  }
+
+  function admitBlock(block, { persist = true, nowMs = Date.now(), gossip = false } = {}) {
+    if (block && typeof block.blockHash === "string" && blockHashes.has(block.blockHash)) {
+      return { admitted: true, duplicate: true, blockHash: block.blockHash, height: block.height };
+    }
+    const expectedPrev = latestBlockHash();
+    const expectedHeight = blocks.length;
+    if (block?.height !== expectedHeight) {
+      return { admitted: false, status: 409, error: `Expected block height ${expectedHeight}, got ${block?.height}.` };
+    }
+    const check = verifyBlockLocal(block, { expectedPreviousBlockHash: expectedPrev, nowMs });
+    if (!check.ok) return { admitted: false, status: 400, error: check.error };
+    blocks.push(check.block);
+    blockHashes.add(check.block.blockHash);
+    for (const txId of check.txIds) sealedTxIds.add(txId);
+    if (persist && blocksFile) {
+      mkdirSync(dirname(blocksFile), { recursive: true });
+      appendFileSync(blocksFile, `${JSON.stringify(check.block)}\n`, "utf8");
+    }
+    if (gossip && gossipOnAdmit && peers.length > 0) {
+      void gossipBlockToPeers(check.block);
+    }
+    return { admitted: true, duplicate: false, blockHash: check.block.blockHash, height: check.block.height };
+  }
+
+  async function sealBlock({ nowMs = Date.now(), gossip = true } = {}) {
+    pruneExpired(nowMs);
+    const unsealed = [...mempool.values()]
+      .filter((tx) => !sealedTxIds.has(tx.txId))
+      .sort((a, b) => (a.txId < b.txId ? -1 : a.txId > b.txId ? 1 : 0))
+      .slice(0, MAX_BLOCK_TXS);
+    if (unsealed.length === 0) {
+      return { sealed: false, status: 409, error: "No unsealed transactions in mempool to seal." };
+    }
+    const header = {
+      schema: BLOCK_SCHEMA,
+      height: blocks.length,
+      previousBlockHash: latestBlockHash(),
+      merkleRoot: computeRoot(unsealed.map((t) => t.txId)),
+      txCount: unsealed.length,
+      sealedAt: new Date(nowMs).toISOString(),
+      sealerAddress: sealer.address,
+      sealerPublicKey: sealer.publicKey,
+      scheme: SCHEME,
+      custody: CUSTODY,
+    };
+    const canonicalPayload = canonical([BLOCK_DOMAIN, header]);
+    const blockHash = sha256Hex(canonicalPayload);
+    const signature = toHex(ml_dsa65.sign(utf8.encode(canonicalPayload), fromHex(sealer.secretKey)));
+    const block = { ...header, transactions: unsealed, blockHash, signature };
+    const res = admitBlock(block, { persist: true, nowMs, gossip: false });
+    if (!res.admitted) return { sealed: false, status: res.status || 400, error: res.error };
+    let gossipResult = { pushed: 0, errors: [] };
+    if (gossip && gossipOnAdmit && peers.length > 0) {
+      gossipResult = await gossipBlockToPeers(block);
+    }
+    return { sealed: true, block, gossipPushed: gossipResult.pushed };
+  }
+
   // Hydrate persisted JSONL on startup (re-verifying every signature!)
   if (dataFile && existsSync(dataFile)) {
     const lines = readFileSync(dataFile, "utf8").split("\n").filter(Boolean);
@@ -269,6 +497,16 @@ export function createCommunityRelay(options = {}) {
         admit(JSON.parse(line), { persist: false, gossip: false });
       } catch {
         // Skip corrupted or expired lines safely
+      }
+    }
+  }
+  if (blocksFile && existsSync(blocksFile)) {
+    const lines = readFileSync(blocksFile, "utf8").split("\n").filter(Boolean);
+    for (const line of lines) {
+      try {
+        admitBlock(JSON.parse(line), { persist: false, gossip: false });
+      } catch {
+        // Skip corrupted lines safely
       }
     }
   }
@@ -400,13 +638,13 @@ export function createCommunityRelay(options = {}) {
     };
   }
 
-  function readJsonBody(req) {
+  function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
     return new Promise((resolve, reject) => {
       const chunks = [];
       let total = 0;
       req.on("data", (chunk) => {
         total += chunk.length;
-        if (total > MAX_BODY_BYTES) {
+        if (total > maxBytes) {
           reject(Object.assign(new Error("Payload too large."), { status: 413 }));
           req.destroy();
           return;
@@ -459,7 +697,46 @@ export function createCommunityRelay(options = {}) {
         autoSyncActive: Boolean(syncTimer),
         mempoolCount: mempool.size,
         mempoolRoot: computeRoot([...mempool.keys()]),
+        blockHeight: blocks.length,
+        latestBlockHash: latestBlockHash(),
+        sealerAddress: sealer.address,
       });
+    }
+
+    if (req.method === "GET" && url.pathname === "/blocks") {
+      return sendJson(res, 200, {
+        schema: "WLS_COMMUNITY_RELAY_BLOCKS/1",
+        count: blocks.length,
+        latestHeight: blocks.length,
+        latestBlockHash: latestBlockHash(),
+        blocks,
+      });
+    }
+
+    if (req.method === "GET" && url.pathname === "/blocks/latest") {
+      return sendJson(res, 200, {
+        ok: true,
+        height: blocks.length,
+        latestBlockHash: latestBlockHash(),
+        block: blocks.length > 0 ? blocks[blocks.length - 1] : null,
+      });
+    }
+
+    if (req.method === "POST" && url.pathname === "/blocks/seal") {
+      const result = await sealBlock({ gossip: true });
+      if (!result.sealed) return sendJson(res, result.status || 409, { error: result.error });
+      return sendJson(res, 201, result);
+    }
+
+    if (req.method === "POST" && url.pathname === "/blocks") {
+      try {
+        const body = await readJsonBody(req, MAX_BLOCK_BODY_BYTES);
+        const result = admitBlock(body, { gossip: true });
+        if (!result.admitted) return sendJson(res, result.status || 400, { error: result.error });
+        return sendJson(res, result.duplicate ? 200 : 201, result);
+      } catch (err) {
+        return sendJson(res, err?.status || 400, { error: err?.message || "Bad request" });
+      }
     }
 
     if (req.method === "GET" && url.pathname === "/mempool/ids") {
@@ -504,7 +781,21 @@ export function createCommunityRelay(options = {}) {
     startAutoSync(Number(options.syncIntervalMs));
   }
 
-  return { server, admit, snapshot, idsSnapshot, syncFromPeers, gossipTxToPeers, startAutoSync, stopAutoSync };
+  return {
+    server,
+    admit,
+    admitBlock,
+    sealBlock,
+    snapshot,
+    idsSnapshot,
+    blocksSnapshot: () => ({ count: blocks.length, latestBlockHash: latestBlockHash(), blocks: [...blocks] }),
+    syncFromPeers,
+    gossipTxToPeers,
+    gossipBlockToPeers,
+    startAutoSync,
+    stopAutoSync,
+    sealerAddress: sealer.address,
+  };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -517,6 +808,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     label: process.env.RELAY_LABEL || "Community WLS Relay",
     disclosure: process.env.RELAY_DISCLOSURE,
     dataFile: process.env.RELAY_DATA_FILE || "./relay-mempool.jsonl",
+    blocksFile: process.env.RELAY_BLOCKS_FILE || "./relay-blocks.jsonl",
+    sealerKeyFile: process.env.RELAY_SEALER_KEY_FILE || "./relay-sealer-key.json",
     peers,
     allowLocalPeers,
     syncIntervalMs: peers.length > 0 ? syncIntervalMs : 0,
