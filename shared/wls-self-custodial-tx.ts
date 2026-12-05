@@ -788,3 +788,34 @@ export async function verifyRelayBlock(
     verifiedOffline: true,
   };
 }
+
+const PEM_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
+const NOSTR_NSEC_RE = /\bnsec1[02-9ac-hj-np-z]{58}\b/;
+const BTC_WIF_UNCOMPRESSED_RE = /\b5[HJK][1-9A-HJ-NP-Za-km-z]{49}\b/;
+const BTC_WIF_COMPRESSED_RE = /\b[KL][1-9A-HJ-NP-Za-km-z]{51}\b/;
+const RAW_SECRET_KEY_JSON_RE = /"secretKey"\s*:\s*"[0-9a-fA-F]{32,}"/;
+
+/**
+ * Checks whether a user accidentally pasted private key material or a key backup
+ * into a public form or verification box. Returns a plain-language reason if detected,
+ * or null when the text looks safe. Never echoes the detected secret.
+ */
+export function detectAccidentalSecretMaterial(text: string): string | null {
+  if (typeof text !== "string" || !text.trim()) return null;
+  if (text.includes(SELF_CUSTODIAL_KEY_BACKUP_SCHEMA)) {
+    return "This looks like an encrypted device key backup (.wlskey.json). Keep backups private and only use them in Restore Backup.";
+  }
+  if (RAW_SECRET_KEY_JSON_RE.test(text)) {
+    return "This looks like a raw private key (secretKey). Never paste private keys into public forms or verifiers.";
+  }
+  if (PEM_PRIVATE_KEY_RE.test(text)) {
+    return "This looks like a PEM private key. Never paste private keys into public forms or verifiers.";
+  }
+  if (NOSTR_NSEC_RE.test(text)) {
+    return "This looks like a Nostr secret key (nsec). Never paste private keys into public forms or verifiers.";
+  }
+  if (BTC_WIF_UNCOMPRESSED_RE.test(text) || BTC_WIF_COMPRESSED_RE.test(text)) {
+    return "This looks like a Bitcoin WIF private key. Never paste private keys into public forms or verifiers.";
+  }
+  return null;
+}

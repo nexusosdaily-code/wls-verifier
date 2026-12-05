@@ -2,6 +2,7 @@ import { useState, type ChangeEvent } from "react";
 import {
   verifySelfCustodialTx,
   verifyRelayBlock,
+  detectAccidentalSecretMaterial,
   RELAY_BLOCK_SCHEMA,
   type VerifiedSelfCustodialTx,
   type VerifiedRelayBlock,
@@ -24,6 +25,11 @@ export function RelayProofCheck() {
     setBlockResult(null);
     setError(null);
     try {
+      const secretWarning = detectAccidentalSecretMaterial(source);
+      if (secretWarning) {
+        setRawJson("");
+        throw new Error(secretWarning);
+      }
       const parsed = JSON.parse(source);
       if (parsed && typeof parsed === "object" && parsed.schema === RELAY_BLOCK_SCHEMA) {
         const parentTrimmed = expectedParent.trim().toLowerCase();
